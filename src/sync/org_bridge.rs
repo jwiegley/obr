@@ -343,8 +343,7 @@ pub fn org_tags_column_from_org(text: &str) -> Option<i32> {
 /// Read a surface's declared [`OrgStyle`] from the file obr is about to
 /// rewrite.
 ///
-/// Only the first line is examined, so this is cheap on a large corpus. A
-/// missing, unreadable, or undeclared file yields the default style, which
+/// A missing, unreadable, or undeclared file yields the default style, which
 /// emits exactly what every previous build emitted — alignment is opt-in, and
 /// upgrading reformats nobody's surface.
 #[must_use]
@@ -352,9 +351,15 @@ pub fn style_from_surface(path: &Path) -> OrgStyle {
     let Ok(text) = std::fs::read_to_string(path) else {
         return OrgStyle::default();
     };
+    style_from_org(&text)
+}
+
+/// Extract rendering choices from an already captured Org surface.
+#[must_use]
+pub fn style_from_org(text: &str) -> OrgStyle {
     OrgStyle {
-        tags_column: org_tags_column_from_org(&text),
-        preserved: harvest_preserved_properties(&text),
+        tags_column: org_tags_column_from_org(text),
+        preserved: harvest_preserved_properties(text),
     }
 }
 

@@ -703,6 +703,75 @@ fn e2e_org_workspace_sync_merge_verifies_its_derived_anchor() {
     );
 }
 
+/// The merge receipt must hash the same user-owned Org style that publication
+/// will render, including custom properties and the file-local tag column.
+#[test]
+fn e2e_org_workspace_sync_merge_preserves_surface_style() {
+    let workspace = ObrWorkspace::new();
+    let init = run_obr(&workspace, ["init"], "styled_org_merge_init");
+    assert!(init.status.success(), "init failed: {}", init.stderr);
+    let create = run_obr(
+        &workspace,
+        ["create", "Styled issue"],
+        "styled_org_merge_create",
+    );
+    assert!(create.status.success(), "create failed: {}", create.stderr);
+    let flush = run_obr(
+        &workspace,
+        ["sync", "--flush-only"],
+        "styled_org_merge_flush",
+    );
+    assert!(flush.status.success(), "flush failed: {}", flush.stderr);
+
+    let surface = obr::config::computed_surface_path(&workspace.root);
+    let original = std::fs::read_to_string(&surface).expect("read Org surface");
+    assert!(original.contains(":END:"), "missing issue property drawer");
+    let styled = format!(
+        "# -*- org-tags-column: -97 -*-\n{}",
+        original.replacen(":END:", ":CUSTOM_OWNER: retained\n:END:", 1)
+    );
+    std::fs::write(&surface, styled).expect("write styled Org surface");
+
+    let merge = run_obr(&workspace, ["sync", "--merge"], "styled_org_merge_first");
+    assert_merge_succeeded(&merge, "styled Org merge");
+    let merged = std::fs::read_to_string(&surface).expect("read merged Org surface");
+    assert!(merged.starts_with("# -*- org-tags-column: -97 -*-\n"));
+    assert!(merged.contains(":CUSTOM_OWNER: retained"));
+    let again = run_obr(&workspace, ["sync", "--merge"], "styled_org_merge_second");
+    assert_merge_succeeded(&again, "idempotent styled Org merge");
+    assert_eq!(
+        std::fs::read_to_string(&surface).expect("read Org surface"),
+        merged
+    );
+}
+
+#[test]
+fn e2e_legacy_org_recovery_refuses_without_a_pending_merge() {
+    let workspace = ObrWorkspace::new();
+    let init = run_obr(&workspace, ["init"], "legacy_org_recovery_init");
+    assert!(init.status.success(), "init failed: {}", init.stderr);
+    let create = run_obr(
+        &workspace,
+        ["create", "Fixture"],
+        "legacy_org_recovery_create",
+    );
+    assert!(create.status.success(), "create failed: {}", create.stderr);
+    let surface = obr::config::computed_surface_path(&workspace.root);
+    let before = std::fs::read(&surface).expect("read Org surface");
+    let recovery = run_obr(
+        &workspace,
+        ["sync", "--merge", "--recover-legacy-org-style"],
+        "legacy_org_recovery_without_pending",
+    );
+    assert!(!recovery.status.success());
+    assert!(
+        recovery
+            .stderr
+            .contains("requires an existing pending merge")
+    );
+    assert_eq!(std::fs::read(&surface).expect("read Org surface"), before);
+}
+
 /// The JSONL-pinned variant of the same flow. JSONL anchors stay byte-exact
 /// copies of the export, and the merge path must keep enforcing that: the
 /// Org fix must not have relaxed anything for JSONL workspaces.

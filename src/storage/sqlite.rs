@@ -18981,6 +18981,7 @@ impl SqliteStorage {
             notes,
             intent,
             crate::sync::org_bridge::ExportFormat::Jsonl,
+            &crate::sync::org_bridge::OrgStyle::default(),
         )
     }
 
@@ -18995,6 +18996,7 @@ impl SqliteStorage {
         notes: &[(String, String)],
         intent: &SyncMergeIntent,
         export_format: crate::sync::org_bridge::ExportFormat,
+        export_style: &crate::sync::org_bridge::OrgStyle,
     ) -> Result<SyncMergePendingReceipt> {
         self.last_capacity_warnings.clear();
         let actor = intent.actor.as_str();
@@ -19311,7 +19313,7 @@ impl SqliteStorage {
                     intent.retention_days,
                     intent.export_as_of,
                     export_format,
-                    &crate::sync::org_bridge::OrgStyle::default(),
+                    export_style,
                 )?;
             let receipt = SyncMergePendingReceipt::new(
                 intent.clone(),

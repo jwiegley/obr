@@ -3303,8 +3303,8 @@ pub struct ExpectedStagedExport {
 
 /// The prefix to record in the Org header: the caller's explicit hint when set,
 /// otherwise the prefix of the first exported issue id.
-fn org_header_prefix<'a>(config: &'a ExportConfig, export_ids: &'a [String]) -> Option<&'a str> {
-    config.issue_prefix.as_deref().or_else(|| {
+fn org_header_prefix<'a>(hint: Option<&'a str>, export_ids: &'a [String]) -> Option<&'a str> {
+    hint.or_else(|| {
         export_ids
             .first()
             .and_then(|id| id.rsplit_once('-'))
@@ -3349,6 +3349,10 @@ pub struct ExportConfig {
     /// `0` means "auto": use up to 64 workers, capped by host parallelism.
     /// `1` is the deterministic serial fallback.
     pub max_parallel_workers: usize,
+    /// Override the surface's Org rendering choices for a witnessed export.
+    /// Legacy pending-merge recovery uses this to replay the reviewed style and
+    /// then restore the original style under the same retained authorities.
+    pub org_style_override: Option<org_bridge::OrgStyle>,
     /// Optional exact staged-output constraint for durable resume workflows.
     ///
     /// The exporter checks both values after the staged file has been flushed,
@@ -11643,14 +11647,19 @@ fn export_to_jsonl_with_policy_expected_authority(
     // export writes to a temp file and renames, so `output_path` still holds
     // the previous generation here. Absent or unreadable means "no declared
     // style", which reproduces the historical output exactly.
-    let style = org_bridge::style_from_surface(output_path);
+    let style = config
+        .org_style_override
+        .clone()
+        .unwrap_or_else(|| org_bridge::style_from_surface(output_path));
     let mut hasher = Sha256::new();
     if format.is_org() {
         // The file header is the only cross-record state in Org emission; it
         // must reach both the writer and the hasher so the staged-bytes
         // digest matches the file's canonical (raw-bytes) hash.
-        let header =
-            org_bridge::org_file_header_styled(org_header_prefix(config, &export_ids), &style);
+        let header = org_bridge::org_file_header_styled(
+            org_header_prefix(config.issue_prefix.as_deref(), &export_ids),
+            &style,
+        );
         writer.write_all(&header)?;
         hasher.update(&header);
     }
@@ -11937,13 +11946,12 @@ pub(crate) fn export_to_writer_with_policy_and_retention_at<W: Write>(
 
     let mut hasher = Sha256::new();
     if format.is_org() {
-        // This writer takes explicit params rather than an ExportConfig, so the
-        // prefix can only come from the exported ids.
-        let header = org_bridge::org_file_header_for(
-            export_ids
-                .first()
-                .and_then(|id| id.rsplit_once('-'))
-                .map(|(prefix, _)| prefix),
+        // Match the file publisher's prefix and style, including an empty
+        // workspace whose prefix is known only from the workspace config.
+        let issue_prefix = storage.get_config("issue_prefix")?;
+        let header = org_bridge::org_file_header_styled(
+            org_header_prefix(issue_prefix.as_deref(), &export_ids),
+            style,
         );
         writer.write_all(&header)?;
         hasher.update(&header);

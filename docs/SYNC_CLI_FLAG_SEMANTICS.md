@@ -33,6 +33,7 @@
 | `--flush-only` | Yes* | N/A | Export DB → JSONL | Explicit |
 | `--import-only` | Yes* | N/A | Import JSONL → DB | Explicit |
 | `--merge` | Yes* | N/A | Three-way merge base + DB + JSONL | Explicit |
+| `--recover-legacy-org-style` | No | `false` | Recover a specific legacy pending Org merge, then restore its exact original style | Explicit; exact source and receipt proofs required |
 | `--reconcile` | Yes* | N/A | Additive JSONL → DB reconciliation (no deletes, no JSONL writes) | Explicit |
 | `--reconcile-additive` | Yes* | N/A | Read-only exact-ID additive recovery plan | Implicit until apply |
 | `--apply` | No | `false` | Apply an additive plan | Explicit, token-gated |
@@ -50,6 +51,16 @@
 
 *One of `--flush-only`, `--import-only`, `--merge`, `--reconcile`,
 `--reconcile-additive`, `--status`, or `--witness` is required.
+
+`--recover-legacy-org-style` requires `--merge`, rejects all force options,
+requires an existing database-committed receipt and the exact pre-merge Org
+source, and refuses any unmodeled drawer properties. It independently verifies
+that the styled database export equals the current source byte-for-byte and the
+default-style export equals the immutable receipt. It publishes that reviewed
+canonical generation, completes the receipt, then restores the original style
+with the retained write authorities and another exact-byte check. Save a backup
+first: interruption between publication and restoration can leave the
+canonical formatting in place, even though issue data remains witnessed.
 
 `--reconcile` deliberately has NO force tier: it rejects `--force`,
 `--rename-prefix`, and `--orphans`. Its guards (conflict markers, duplicate

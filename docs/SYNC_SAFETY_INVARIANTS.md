@@ -74,7 +74,16 @@ These are explicit design exclusions. obr sync is intentionally less invasive th
 | NGI-4 | HIGH | `sync --status` never probes VCS and emits a stable compatibility pointer | E2E inside/outside a Git repository: exact `{available:false, reason:"not_probed", diagnostic_command:"obr vcs-status --json"}` object |
 | NGI-5 | HIGH | VCS observation is available only through the explicit budgeted `obr vcs-status` command | E2E tracked/dirty/missing-Git/non-repo semantics, deadline-aware secure capture/hash, direct-child termination/reap before return, anonymous-file output bounds, inherited-descriptor return, non-UTF-8 path, and external-path redaction; an individual filesystem read and cleanup may extend the probe budget, the selected executable remains trusted, and arbitrary descendants are not claimed sandboxed |
 
-### 2.6 Additive Reconciliation Invariants
+### 2.6 Pending Org Merge Recovery Invariants
+
+| ID | Risk | Invariant | Test Strategy |
+|----|------|-----------|---------------|
+| OM-1 | CRITICAL | New Org merge receipts use the style of the authority-pinned source, including unmodeled properties, and the same header prefix as publication | Styled Org merge followed by an idempotent second merge |
+| OM-2 | CRITICAL | Legacy recovery requires an explicit flag, the exact pre-merge source, a matching database witness, no unmodeled properties, and exact styled and canonical export hashes and issue mappings | Reject source drift, custom properties, wrong output, absent receipt, and force options |
+| OM-3 | HIGH | Legacy recovery replays the immutable canonical receipt, then restores the exact original style under retained authorities | Rehearse an old pending receipt; compare source bytes and issue state before and after |
+| OM-4 | HIGH | Interruption between canonical publication and style restoration may leave canonical formatting; operators retain a source backup and inspect state before repair | Review interrupted recovery evidence and retain the pre-merge source |
+
+### 2.7 Additive Reconciliation Invariants
 
 | ID | Risk | Invariant | Test Strategy |
 |----|------|-----------|---------------|

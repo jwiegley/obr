@@ -2891,6 +2891,15 @@ pub struct SyncArgs {
     #[arg(long)]
     pub merge: bool,
 
+    /// Recover a legacy pending Org merge using its exact canonical receipt
+    ///
+    /// Only for an already-pending merge whose source exactly matches the
+    /// current database export and has no unmodeled drawer properties. Replays
+    /// the recorded canonical export, then restores the original style while
+    /// holding the same authorities. Save the source before recovery.
+    #[arg(long, requires = "merge")]
+    pub recover_legacy_org_style: bool,
+
     /// Additively reconcile JSONL into the database (JSONL → DB, lossless)
     ///
     /// Classifies every JSONL row against full issue state instead of the

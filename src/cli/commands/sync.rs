@@ -46,7 +46,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, IsTerminal};
+use std::io::{BufReader, IsTerminal, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
@@ -591,14 +591,24 @@ struct SyncDispatchOptions {
     history_config: HistoryConfig,
 }
 
+struct LegacyOrgStyleRestore {
+    style: crate::sync::org_bridge::OrgStyle,
+    raw_sha256: String,
+    history: HistoryConfig,
+    max_parallel_workers: usize,
+    allow_external_jsonl: bool,
+}
+
 struct PendingSyncMergeCompletion {
     receipt: SyncMergePendingReceipt,
     base_authority: crate::sync::JsonlFamilyWriteLock,
+    legacy_style_restore: Option<LegacyOrgStyleRestore>,
 }
 
 struct ReconciledPendingSyncMerge {
     published_source: Arc<JsonlSourceSnapshot>,
     terminal_receipt: SyncMergePendingReceipt,
+    legacy_style_restore: Option<LegacyOrgStyleRestore>,
 }
 
 enum DeferredSyncOutput {
@@ -804,6 +814,15 @@ fn should_defer_jsonl_recovery(args: &SyncArgs) -> bool {
 /// `recover_database_from_jsonl` has already moved the existing DB aside.
 #[allow(clippy::too_many_lines)]
 pub fn validate_sync_mode_args(args: &SyncArgs) -> Result<()> {
+    if args.recover_legacy_org_style
+        && (!args.merge || args.force || args.force_db || args.force_jsonl)
+    {
+        return Err(BeadsError::Validation {
+            field: "recover_legacy_org_style".to_string(),
+            reason: "--recover-legacy-org-style requires --merge and cannot be combined with force options"
+                .to_string(),
+        });
+    }
     if args.skip_invalid_records && !args.import_only {
         return Err(BeadsError::Validation {
             field: "skip_invalid_records".to_string(),
@@ -1286,12 +1305,93 @@ fn finalize_sync_dispatch_completion(
             operation: "terminal sync merge adoption and receipt cleanup".to_string(),
             source: Box::new(source),
         })?;
+        if let Some(restore) = pending_merge.legacy_style_restore.as_ref() {
+            restore_legacy_org_style(open_result, published_source, &pending_merge, restore)
+                .map_err(|source| BeadsError::CommittedStateUnwitnessed {
+                    operation: "legacy Org style restoration after merge recovery".to_string(),
+                    source: Box::new(source),
+                })?;
+        }
     }
 
     if let Some(output) = deferred_output {
         render_deferred_sync_output(output, ctx);
     }
     Ok(())
+}
+
+fn restore_legacy_org_style(
+    open_result: &mut config::OpenStorageResult,
+    canonical_source: &JsonlSourceSnapshot,
+    pending: &PendingSyncMergeCompletion,
+    restore: &LegacyOrgStyleRestore,
+) -> Result<()> {
+    let database_authority = open_result
+        .storage
+        .attached_write_authority()
+        .ok_or_else(|| BeadsError::SyncConflict {
+            message: "Legacy Org style restoration requires database authority".to_string(),
+        })?;
+    let jsonl_path = open_result.paths.jsonl_path.clone();
+    let obr_dir = open_result.paths.obr_dir.clone();
+    let base_before = pending.base_authority.capture_target()?.state_witness();
+    let issue_prefix = open_result.storage.get_config("issue_prefix")?;
+    let export_config = ExportConfig {
+        force: false,
+        issue_prefix,
+        is_default_path: true,
+        error_policy: ExportErrorPolicy::Strict,
+        retention_days: pending.receipt.intent.retention_days,
+        export_as_of: Some(pending.receipt.intent.export_as_of),
+        obr_dir: Some(obr_dir.clone()),
+        allow_external_jsonl: restore.allow_external_jsonl,
+        show_progress: false,
+        history: restore.history.clone(),
+        max_parallel_workers: restore.max_parallel_workers,
+        org_style_override: Some(restore.style.clone()),
+        expected_staged_output: Some(ExpectedStagedExport {
+            raw_sha256: restore.raw_sha256.clone(),
+            issue_count: pending.receipt.jsonl_after_issue_count,
+            issue_hashes: pending.receipt.jsonl_after_issue_hashes.clone(),
+        }),
+    };
+    let restored_source = {
+        let (storage, _, _, authority) = open_result.jsonl_write_context();
+        let authority = authority.ok_or_else(|| BeadsError::SyncConflict {
+            message: "Legacy Org style restoration requires source authority".to_string(),
+        })?;
+        let (export, _) = export_to_jsonl_with_policy_expected_under_authorities(
+            storage,
+            &jsonl_path,
+            &export_config,
+            ExpectedJsonlSourceRef::Present(canonical_source),
+            authority,
+            &database_authority,
+        )?;
+        finalize_export_under_authority(
+            storage,
+            &export,
+            Some(&export.issue_hashes),
+            &jsonl_path,
+            authority,
+        )?;
+        let restored = export.published_source_arc()?;
+        let expected_base = crate::sync::expected_base_anchor_content_sha256(&restored)?;
+        let base = refresh_base_snapshot_from_flushed_jsonl_snapshot_under_authority(
+            &restored,
+            &obr_dir,
+            &base_before,
+            &pending.base_authority,
+        )?;
+        if base.content_sha256() != expected_base {
+            return Err(BeadsError::SyncConflict {
+                message: "Restored Org style base does not match the exact source".to_string(),
+            });
+        }
+        restored
+    };
+    open_result.adopt_published_jsonl_source(restored_source, None)?;
+    open_result.verify_retained_jsonl_source_current()
 }
 
 fn finalize_pending_sync_merge_after_adoption(
@@ -2691,6 +2791,7 @@ fn execute_flush(
         show_progress,
         history: history_config,
         max_parallel_workers: args.export_parallelism.unwrap_or(0),
+        org_style_override: None,
         expected_staged_output: None,
     };
 
@@ -4423,6 +4524,68 @@ fn render_reconcile_receipt_text(receipt: &SyncReconcileReceipt) {
     }
 }
 
+fn merge_export_style(
+    format: crate::sync::org_bridge::ExportFormat,
+    source: Option<&JsonlSourceSnapshot>,
+) -> Result<crate::sync::org_bridge::OrgStyle> {
+    if !format.is_org() {
+        return Ok(crate::sync::org_bridge::OrgStyle::default());
+    }
+    let Some(source) = source else {
+        return Ok(crate::sync::org_bridge::OrgStyle::default());
+    };
+    let mut text = String::new();
+    source.reader().read_to_string(&mut text)?;
+    Ok(crate::sync::org_bridge::style_from_org(&text))
+}
+
+fn verify_legacy_org_style_recovery(
+    storage: &crate::storage::SqliteStorage,
+    source: &JsonlSourceSnapshot,
+    receipt: &SyncMergePendingReceipt,
+) -> Result<crate::sync::org_bridge::OrgStyle> {
+    let format = crate::sync::org_bridge::ExportFormat::for_path(source.display_path());
+    if !format.is_org() {
+        return Err(BeadsError::SyncConflict {
+            message: "Legacy Org style recovery requires an Org source".to_string(),
+        });
+    }
+    let style = merge_export_style(format, Some(source))?;
+    if style.tags_column.is_none() || !style.preserved.is_empty() {
+        return Err(BeadsError::SyncConflict {
+            message: "Legacy Org style recovery requires a declared tag column and no unmodeled properties"
+                .to_string(),
+        });
+    }
+    for (candidate_style, expected_hash) in [
+        (&style, source.raw_sha256()),
+        (
+            &crate::sync::org_bridge::OrgStyle::default(),
+            receipt.jsonl_after_raw_sha256.as_str(),
+        ),
+    ] {
+        let (export, _) = crate::sync::export_to_writer_with_policy_and_retention_at(
+            storage,
+            &mut std::io::sink(),
+            ExportErrorPolicy::Strict,
+            receipt.intent.retention_days,
+            receipt.intent.export_as_of,
+            format,
+            candidate_style,
+        )?;
+        if export.content_hash != expected_hash
+            || export.exported_count != receipt.jsonl_after_issue_count
+            || crate::sync::sync_merge_export_hash_mapping_witness(&export.issue_hashes)?
+                != receipt.jsonl_after_issue_hashes
+        {
+            return Err(BeadsError::SyncConflict {
+                message: "Legacy Org style recovery could not prove both exact exports".to_string(),
+            });
+        }
+    }
+    Ok(style)
+}
+
 fn optional_source_matches(
     source: Option<&JsonlSourceSnapshot>,
     expected_state: &JsonlSourceStateWitness,
@@ -4563,6 +4726,26 @@ fn reconcile_pending_sync_merge_artifacts(
     );
     let jsonl_is_after = source_matches_pending_merge_output(current_source, &receipt)?;
     let jsonl_path = &path_policy.jsonl_path;
+    let legacy_style_restore = if args.recover_legacy_org_style {
+        if no_db || receipt.phase != SyncMergePendingPhase::DatabaseCommitted || !jsonl_is_before {
+            return Err(BeadsError::SyncConflict {
+                message: "Legacy Org style recovery requires a persistent database, the exact pre-merge source and a database-committed receipt"
+                    .to_string(),
+            });
+        }
+        let source = current_source.ok_or_else(|| BeadsError::SyncConflict {
+            message: "Legacy Org style recovery requires a present source".to_string(),
+        })?;
+        Some(LegacyOrgStyleRestore {
+            style: verify_legacy_org_style_recovery(storage, source, &receipt)?,
+            raw_sha256: source.raw_sha256().to_string(),
+            history: history_config.clone(),
+            max_parallel_workers: args.export_parallelism.unwrap_or(0),
+            allow_external_jsonl: path_policy.allow_external_jsonl,
+        })
+    } else {
+        None
+    };
     let published_source = match receipt.phase {
         SyncMergePendingPhase::DatabaseCommitted => {
             if !jsonl_is_before && !jsonl_is_after {
@@ -4588,6 +4771,9 @@ fn reconcile_pending_sync_merge_artifacts(
                 show_progress,
                 history: history_config,
                 max_parallel_workers: args.export_parallelism.unwrap_or(0),
+                org_style_override: args
+                    .recover_legacy_org_style
+                    .then(crate::sync::org_bridge::OrgStyle::default),
                 expected_staged_output: Some(ExpectedStagedExport {
                     raw_sha256: receipt.jsonl_after_raw_sha256.clone(),
                     issue_count: receipt.jsonl_after_issue_count,
@@ -4768,6 +4954,7 @@ fn reconcile_pending_sync_merge_artifacts(
     Ok(ReconciledPendingSyncMerge {
         published_source,
         terminal_receipt: receipt,
+        legacy_style_restore,
     })
 }
 
@@ -5176,6 +5363,7 @@ fn execute_source_repo_path_migration(
             pending_merge: Some(PendingSyncMergeCompletion {
                 receipt: reconciled.terminal_receipt,
                 base_authority,
+                legacy_style_restore: reconciled.legacy_style_restore,
             }),
             deferred_output: Some(deferred_output),
         });
@@ -5267,12 +5455,15 @@ fn execute_source_repo_path_migration(
         note_witnesses: Vec::new(),
         database_before: plan.database_before,
     };
+    let export_format = crate::sync::org_bridge::ExportFormat::for_path(jsonl_path);
+    let export_style = merge_export_style(export_format, source)?;
     let pending_receipt = storage.apply_sync_merge_atomically_with_format(
         &plan.changed_kept,
         &[],
         &[],
         &intent,
-        crate::sync::org_bridge::ExportFormat::for_path(jsonl_path),
+        export_format,
+        &export_style,
     )?;
     plan.receipt
         .warnings
@@ -5311,6 +5502,7 @@ fn execute_source_repo_path_migration(
         pending_merge: Some(PendingSyncMergeCompletion {
             receipt: reconciled.terminal_receipt,
             base_authority,
+            legacy_style_restore: reconciled.legacy_style_restore,
         }),
         deferred_output: Some(DeferredSyncOutput::SourceRepoPathMigration {
             receipt: plan.receipt,
@@ -5397,8 +5589,15 @@ fn execute_merge(
             pending_merge: Some(PendingSyncMergeCompletion {
                 receipt: reconciled.terminal_receipt,
                 base_authority,
+                legacy_style_restore: reconciled.legacy_style_restore,
             }),
             deferred_output: Some(deferred_output),
+        });
+    }
+
+    if args.recover_legacy_org_style {
+        return Err(BeadsError::SyncConflict {
+            message: "Legacy Org style recovery requires an existing pending merge".to_string(),
         });
     }
 
@@ -5575,12 +5774,16 @@ fn execute_merge(
         note_witnesses,
         database_before,
     };
+    let export_format =
+        crate::sync::org_bridge::ExportFormat::for_path(jsonl_authority.canonical_jsonl_path());
+    let export_style = merge_export_style(export_format, source)?;
     let pending_receipt = storage.apply_sync_merge_atomically_with_format(
         &changed_kept,
         &report.deleted,
         &report.notes,
         &intent,
-        crate::sync::org_bridge::ExportFormat::for_path(jsonl_authority.canonical_jsonl_path()),
+        export_format,
+        &export_style,
     )?;
     let capacity_warnings = pending_receipt.capacity_warnings.clone();
     let _ = storage.take_capacity_warnings();
@@ -5615,6 +5818,7 @@ fn execute_merge(
         pending_merge: Some(PendingSyncMergeCompletion {
             receipt: reconciled.terminal_receipt,
             base_authority,
+            legacy_style_restore: reconciled.legacy_style_restore,
         }),
         deferred_output: Some(DeferredSyncOutput::Merge {
             report,
@@ -5878,6 +6082,101 @@ mod tests {
             dependencies: vec![],
             comments: vec![],
         }
+    }
+
+    #[test]
+    fn legacy_org_recovery_requires_exact_styled_and_canonical_exports() {
+        use crate::sync::org_bridge::{ExportFormat, OrgStyle};
+        use crate::sync::{
+            ExportErrorPolicy, JsonlSourceStateWitness, SyncMergeIntent, SyncMergePendingReceipt,
+            capture_sync_database_witness, capture_sync_merge_core_witness,
+            export_to_writer_with_policy_and_retention_at,
+        };
+
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().canonicalize().unwrap().join("PLAN.org");
+        let storage = SqliteStorage::open_memory().unwrap();
+        storage
+            .upsert_issue_for_import(&make_test_issue("proof-a", "Fixture"))
+            .unwrap();
+        let cutoff = Utc::now();
+        let style = OrgStyle {
+            tags_column: Some(-97),
+            ..OrgStyle::default()
+        };
+        let mut styled = Vec::new();
+        export_to_writer_with_policy_and_retention_at(
+            &storage,
+            &mut styled,
+            ExportErrorPolicy::Strict,
+            None,
+            cutoff,
+            ExportFormat::Org,
+            &style,
+        )
+        .unwrap();
+        fs::write(&path, &styled).unwrap();
+        let source = capture_jsonl_source_snapshot(&path).unwrap();
+        let (canonical, _) = export_to_writer_with_policy_and_retention_at(
+            &storage,
+            &mut Vec::new(),
+            ExportErrorPolicy::Strict,
+            None,
+            cutoff,
+            ExportFormat::Org,
+            &OrgStyle::default(),
+        )
+        .unwrap();
+        let intent = SyncMergeIntent {
+            schema_version: 2,
+            database_authority_sha256: "11".repeat(32),
+            jsonl_authority_sha256: "22".repeat(32),
+            jsonl_path_sha256: "33".repeat(32),
+            jsonl_before: source.state_witness(),
+            jsonl_before_content_sha256: Some(source.content_sha256().to_string()),
+            base_authority_sha256: "44".repeat(32),
+            base_before: JsonlSourceStateWitness::Missing,
+            base_before_content_sha256: None,
+            resolution: "manual".to_string(),
+            actor: "fixture".to_string(),
+            event_attribution: storage.pending_event_attribution_for_review(),
+            capacity_policy: storage.workflow_capacity_policy_for_review(),
+            retention_days: None,
+            export_as_of: cutoff,
+            changed_kept_issue_ids: vec![],
+            kept_issue_witnesses: vec![],
+            deleted_issue_ids: vec![],
+            note_witnesses: vec![],
+            database_before: capture_sync_database_witness(&storage).unwrap(),
+        };
+        let receipt = SyncMergePendingReceipt::new(
+            intent,
+            cutoff.to_rfc3339(),
+            capture_sync_merge_core_witness(&storage).unwrap(),
+            canonical.content_hash,
+            canonical.exported_count,
+            &canonical.issue_hashes,
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(
+            super::verify_legacy_org_style_recovery(&storage, &source, &receipt).unwrap(),
+            style
+        );
+
+        let with_property = String::from_utf8(styled.clone()).unwrap().replacen(
+            ":END:",
+            ":CUSTOM_OWNER: retained\n:END:",
+            1,
+        );
+        fs::write(&path, with_property).unwrap();
+        let source = capture_jsonl_source_snapshot(&path).unwrap();
+        assert!(super::verify_legacy_org_style_recovery(&storage, &source, &receipt).is_err());
+
+        styled.push(b'\n');
+        fs::write(&path, styled).unwrap();
+        let source = capture_jsonl_source_snapshot(&path).unwrap();
+        assert!(super::verify_legacy_org_style_recovery(&storage, &source, &receipt).is_err());
     }
 
     #[test]
@@ -6173,6 +6472,30 @@ mod tests {
         let err = validate_sync_mode_args(&reconcile_conflict)
             .expect_err("additive reconciliation and status should conflict");
         assert!(matches!(err, BeadsError::Validation { .. }));
+    }
+
+    #[test]
+    fn legacy_org_recovery_requires_merge_without_force() {
+        let no_merge = SyncArgs {
+            recover_legacy_org_style: true,
+            ..SyncArgs::default()
+        };
+        assert!(validate_sync_mode_args(&no_merge).is_err());
+        for (force, force_db, force_jsonl) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let args = SyncArgs {
+                merge: true,
+                recover_legacy_org_style: true,
+                force,
+                force_db,
+                force_jsonl,
+                ..SyncArgs::default()
+            };
+            assert!(validate_sync_mode_args(&args).is_err());
+        }
     }
 
     #[test]

@@ -431,6 +431,25 @@ fn e2e_every_sync_mode_has_zero_git_authority_and_zero_git_mutation() {
         }
     }
 
+    // Legacy Org recovery must also retain zero Git authority when it refuses
+    // a workspace with no pending receipt.
+    let legacy_recovery = guarded_sync(
+        &workspace,
+        &sentinel_path,
+        &sentinel_dir,
+        &strings(&["sync", "--merge", "--recover-legacy-org-style"]),
+        &[],
+        "matrix_legacy_org_recovery",
+    );
+    assert!(!legacy_recovery.status.success());
+    assert!(
+        legacy_recovery
+            .stderr
+            .contains("requires an existing pending merge"),
+        "unexpected legacy recovery refusal: {}",
+        legacy_recovery.stderr
+    );
+
     // These modes have distinct, supported JSONL-only implementations. A
     // reviewed additive reconciliation is deliberately absent: it compares
     // against and may apply to the durable database, so `--no-db` does not

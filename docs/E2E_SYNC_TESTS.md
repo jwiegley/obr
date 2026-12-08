@@ -25,6 +25,7 @@ The e2e sync test suite verifies several critical safety properties:
 | `tests/e2e_sync_failure_injection.rs` | Read-only dirs, permission errors, atomic guarantees |
 | `tests/e2e_sync_preflight_integration.rs` | Preflight checks catch safety issues before writes |
 | `tests/e2e_sync_reconcile.rs` | Additive `--reconcile`: false-equal repair, event preservation, dry-run zero-mutation, witness rollback |
+| `tests/e2e_sync_status_health.rs` | Styled Org merge receipt and idempotency; legacy recovery refuses without a pending receipt |
 | `tests/e2e_basic_lifecycle.rs` | Additive dry-run/apply/idempotency receipt, event preservation, and unchanged-source coverage |
 
 ## Running the Tests

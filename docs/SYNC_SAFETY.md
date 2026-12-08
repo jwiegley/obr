@@ -114,6 +114,13 @@ arbitrary daemonized descendants. No sync mode calls or delegates to it.
 | **Both modified conflict** | Silently choosing between divergent SQLite and JSONL edits | `--force`, `--force-db`, `--force-jsonl` |
 | **Delete vs modify conflict** | Silently deleting one side's edit | `--force`, `--force-db`, `--force-jsonl` |
 | **Convergent creation conflict** | Silently choosing between independently created same-ID issues | `--force`, `--force-db`, `--force-jsonl` |
+| **Legacy Org style recovery** | Replaying a pending canonical receipt against changed issue content or dropping unmodeled properties | **None**; explicit `--recover-legacy-org-style` requires both exact export proofs |
+
+Legacy Org recovery retains the normal receipt, source and database authority
+checks. It may briefly publish the receipt's canonical formatting before
+restoring the original style under the same retained authorities. An
+interruption can leave the canonical formatting in place, so save the original
+source before recovery and inspect state before any further repair.
 
 ### Additive Reconciliation Guards
 
